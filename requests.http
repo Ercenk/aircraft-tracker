@@ -1,0 +1,69 @@
+### Aircraft Tracker API - REST Client requests
+### Requires the "REST Client" VS Code extension (humao.rest-client)
+### Click "Send Request" above any block to run it.
+
+@baseUrl = http://192.168.1.155:8000
+@testHex = a58c29
+
+### Health check
+GET {{baseUrl}}/health
+
+
+### Aircraft currently within radius (right now)
+GET {{baseUrl}}/aircraft/current
+
+
+### Timeline - everything logged in the last 24 hours
+GET {{baseUrl}}/aircraft/timeline?since_hours=24
+
+
+### Timeline - last 7 days, capped at 100 rows
+GET {{baseUrl}}/aircraft/timeline?since_hours=168&limit=100
+
+
+### Timeline - filtered to one specific aircraft
+GET {{baseUrl}}/aircraft/timeline?hex={{testHex}}&since_hours=168
+
+
+### Interesting aircraft - last 7 days (military, emergency squawk, rare type, etc.)
+GET {{baseUrl}}/aircraft/interesting?since_hours=168
+
+
+### Interesting aircraft - default lookback window
+GET {{baseUrl}}/aircraft/interesting
+
+
+### Full sighting history + summary for one aircraft
+GET {{baseUrl}}/aircraft/{{testHex}}/history
+
+
+### Enriched info (registration, type, photo) - fetches + caches on first call
+GET {{baseUrl}}/aircraft/{{testHex}}/info
+
+
+### List current watchlist entries
+GET {{baseUrl}}/watchlist
+
+
+### Add a watchlist entry by registration
+POST {{baseUrl}}/watchlist
+Content-Type: application/json
+
+{
+  "registration": "N628TS",
+  "note": "example watch entry"
+}
+
+
+### Add a watchlist entry by hex
+POST {{baseUrl}}/watchlist
+Content-Type: application/json
+
+{
+  "hex": "a58c29",
+  "note": "example hex watch entry"
+}
+
+
+### Delete a watchlist entry (replace 1 with the actual id from GET /watchlist)
+DELETE {{baseUrl}}/watchlist/1

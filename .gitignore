@@ -1,0 +1,3 @@
+aircraft.db
+__pycache__/**/*
+venv/**/*
