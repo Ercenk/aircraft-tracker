@@ -232,6 +232,10 @@
           "times_seen": {
             "title": "Times Seen",
             "type": "integer"
+          },
+          "visit_count": {
+            "title": "Visit Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -239,6 +243,7 @@
           "first_seen",
           "last_seen",
           "times_seen",
+          "visit_count",
           "is_interesting"
         ],
         "title": "AircraftSummary",
@@ -353,7 +358,7 @@
         "properties": {
           "aircraft": {
             "items": {
-              "$ref": "#/components/schemas/Sighting"
+              "$ref": "#/components/schemas/CurrentSighting"
             },
             "title": "Aircraft",
             "type": "array"
@@ -368,6 +373,164 @@
           "aircraft"
         ],
         "title": "CurrentAircraftResponse",
+        "type": "object"
+      },
+      "CurrentSighting": {
+        "properties": {
+          "altitude_ft": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Altitude Ft"
+          },
+          "destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AirportInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "distance_miles": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Distance Miles"
+          },
+          "emergency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emergency"
+          },
+          "flight": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flight"
+          },
+          "ground_speed_kt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ground Speed Kt"
+          },
+          "hex": {
+            "title": "Hex",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "interesting_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interesting Reason"
+          },
+          "lat": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lat"
+          },
+          "lon": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lon"
+          },
+          "on_ground": {
+            "title": "On Ground",
+            "type": "boolean"
+          },
+          "origin": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AirportInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seen_at": {
+            "title": "Seen At",
+            "type": "number"
+          },
+          "squawk": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Squawk"
+          },
+          "track_deg": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Track Deg"
+          }
+        },
+        "required": [
+          "id",
+          "hex",
+          "on_ground",
+          "seen_at"
+        ],
+        "title": "CurrentSighting",
         "type": "object"
       },
       "HTTPValidationError": {

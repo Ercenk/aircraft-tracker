@@ -3,7 +3,7 @@ Local aircraft tracker: logs sightings from readsb, serves current/timeline/
 interesting aircraft lists, and enriches with registration/type/photo.
 
 Install:
-    pip install fastapi uvicorn requests --break-system-packages
+    python -m pip install -r requirements.txt  # in a virtual environment
 
 Run:
     uvicorn main:app --host 0.0.0.0 --port 8000
@@ -144,9 +144,9 @@ def classify_instant(hex_code: str, raw: dict, ac: dict, is_new: bool) -> str | 
     if is_circling(hex_code, ac.get("track_deg")):
         reasons.append("circling")
 
-    watch_note = db.match_watchlist_hex(hex_code)
-    if watch_note:
-        reasons.append(f"watchlist:{watch_note}")
+    reason = db.watchlist_reason(db.match_watchlist_hex(hex_code))
+    if reason:
+        reasons.append(reason)
 
     return ",".join(reasons) if reasons else None
 
@@ -161,9 +161,9 @@ def classify_after_enrichment(hex_code: str, info: dict):
             db.append_interesting_reason(hex_code, f"rare_type_{type_code}")
 
     registration = info.get("registration")
-    note = db.match_watchlist_registration(registration)
-    if note:
-        db.append_interesting_reason(hex_code, f"watchlist:{note}")
+    reason = db.watchlist_reason(db.match_watchlist_registration(registration))
+    if reason:
+        db.append_interesting_reason(hex_code, reason)
 
 
 async def poll_loop():
@@ -254,6 +254,7 @@ class AircraftSummary(BaseModel):
     first_seen: float
     last_seen: float
     times_seen: int
+    visit_count: int
     last_flight: str | None = None
     is_interesting: bool
     interesting_reason: str | None = None
@@ -261,9 +262,13 @@ class AircraftSummary(BaseModel):
     destination: AirportInfo | None = None
 
 
+class CurrentSighting(Sighting):
+    interesting_reason: str | None = None
+
+
 class CurrentAircraftResponse(BaseModel):
     count: int
-    aircraft: list[Sighting]
+    aircraft: list[CurrentSighting]
 
 
 class TimelineResponse(BaseModel):
@@ -316,9 +321,10 @@ def current_aircraft():
     cutoff = time.time() - (POLL_INTERVAL_SECS * 2)
     with db.get_conn() as conn:
         rows = conn.execute(
-            """SELECT s.*, fr.origin_json, fr.destination_json
+            """SELECT s.*, fr.origin_json, fr.destination_json, al.interesting_reason
                FROM sightings s
                LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
+               LEFT JOIN aircraft_log al ON al.hex = s.hex
                INNER JOIN (
                    SELECT hex, MAX(seen_at) AS max_seen FROM sightings GROUP BY hex
                ) latest ON s.hex = latest.hex AND s.seen_at = latest.max_seen

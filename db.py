@@ -5,6 +5,8 @@ import time
 from contextlib import contextmanager
 
 DB_PATH = "aircraft.db"
+VISIT_GAP_SECONDS = 15 * 60
+MANY_TIMES_VISIT_THRESHOLD = 10
 
 SCHEMA = """
 -- Every sighting we log (one row per aircraft per poll interval it's in range)
@@ -32,6 +34,7 @@ CREATE TABLE IF NOT EXISTS aircraft_log (
     first_seen REAL NOT NULL,
     last_seen REAL NOT NULL,
     times_seen INTEGER NOT NULL DEFAULT 1,
+    visit_count INTEGER NOT NULL DEFAULT 1,
     last_flight TEXT,
     is_interesting INTEGER NOT NULL DEFAULT 0,
     interesting_reason TEXT
@@ -86,6 +89,7 @@ def get_conn():
 def init_db():
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        conn.execute("BEGIN IMMEDIATE")
         sighting_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(sightings)").fetchall()
         }
@@ -95,17 +99,65 @@ def init_db():
             )
         if "emergency" not in sighting_columns:
             conn.execute("ALTER TABLE sightings ADD COLUMN emergency TEXT")
+        log_columns = {row["name"] for row in conn.execute("PRAGMA table_info(aircraft_log)")}
+        if "visit_count" not in log_columns:
+            conn.execute(
+                "ALTER TABLE aircraft_log ADD COLUMN visit_count INTEGER NOT NULL DEFAULT 1"
+            )
+            backfill_visits(conn)
+
+
+def merge_reasons(*values: str | None) -> dict[str, None]:
+    return dict.fromkeys(
+        token for value in values if value for token in value.split(",") if token
+    )
+
+
+def watchlist_reason(note: str | None) -> str | None:
+    if note is None:
+        return None
+    if not note:
+        return "watchlist"
+    return "watchlist:" + note.replace("%", "%25").replace(",", "%2C")
+
+
+def apply_visit_reasons(reasons: dict[str, None], visit_count: int):
+    if visit_count > 1:
+        reasons.pop("first_sighting", None)
+    if visit_count > MANY_TIMES_VISIT_THRESHOLD:
+        reasons["many_times"] = None
+
+
+def backfill_visits(conn: sqlite3.Connection):
+    rows = conn.execute(
+        """WITH ordered AS (
+               SELECT hex, seen_at,
+                      LAG(seen_at) OVER (PARTITION BY hex ORDER BY seen_at) AS previous_seen
+               FROM sightings
+           ), visits AS (
+               SELECT hex, COUNT(*) AS visit_count
+               FROM ordered
+               WHERE previous_seen IS NULL OR seen_at - previous_seen > ?
+               GROUP BY hex
+           )
+           SELECT al.hex, al.interesting_reason, COALESCE(v.visit_count, 1) AS visit_count
+           FROM aircraft_log al LEFT JOIN visits v ON al.hex = v.hex""",
+        (VISIT_GAP_SECONDS,),
+    ).fetchall()
+    for row in rows:
+        # The old enrichment path always appended the raw watchlist note last.
+        legacy = "," + (row["interesting_reason"] or "")
+        flags, separator, note = legacy.partition(",watchlist:")
+        reasons = merge_reasons(flags, watchlist_reason(note) if separator else None)
+        reasons.pop("first_time", None)
+        if row["visit_count"] == 1:
+            reasons["first_sighting"] = None
+        reasons.pop("many_times", None)
+        apply_visit_reasons(reasons, row["visit_count"])
         conn.execute(
-            """UPDATE aircraft_log
-               SET is_interesting = CASE
-                       WHEN times_seen = 1 OR times_seen > 30 THEN 1
-                       ELSE 0
-                   END,
-                   interesting_reason = CASE
-                       WHEN times_seen = 1 THEN 'first_time'
-                       WHEN times_seen > 30 THEN 'many_times'
-                       ELSE NULL
-                   END"""
+            """UPDATE aircraft_log SET visit_count = ?, is_interesting = ?, interesting_reason = ?
+               WHERE hex = ?""",
+            (row["visit_count"], bool(reasons), ",".join(reasons) or None, row["hex"]),
         )
 
 
@@ -128,24 +180,27 @@ def log_sighting(ac: dict, distance_miles: float, interesting_reason: str | None
              ac.get("ground_speed_kt"), ac.get("track_deg"), ac.get("squawk"),
              ac.get("emergency"), distance_miles, now),
         )
-        existing = conn.execute("SELECT hex FROM aircraft_log WHERE hex = ?", (ac["hex"],)).fetchone()
+        existing = conn.execute(
+            "SELECT last_seen, visit_count, interesting_reason FROM aircraft_log WHERE hex = ?",
+            (ac["hex"],),
+        ).fetchone()
         if existing:
+            visit_count = existing["visit_count"] + (now - existing["last_seen"] > VISIT_GAP_SECONDS)
+            reasons = merge_reasons(existing["interesting_reason"], interesting_reason)
+            apply_visit_reasons(reasons, visit_count)
             conn.execute(
                 """UPDATE aircraft_log
                    SET last_seen = ?, times_seen = times_seen + 1, last_flight = ?,
-                       is_interesting = CASE WHEN times_seen + 1 > 30 THEN 1 ELSE 0 END,
-                       interesting_reason = CASE
-                           WHEN times_seen + 1 > 30 THEN 'many_times'
-                           ELSE NULL
-                       END
+                       visit_count = ?, is_interesting = ?, interesting_reason = ?
                    WHERE hex = ?""",
-                (now, ac.get("flight"), ac["hex"]),
+                (now, ac.get("flight"), visit_count, bool(reasons), ",".join(reasons) or None, ac["hex"]),
             )
         else:
+            reasons = merge_reasons(interesting_reason)
             conn.execute(
                 """INSERT INTO aircraft_log (hex, first_seen, last_seen, last_flight, is_interesting, interesting_reason)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                     (ac["hex"], now, now, ac.get("flight"), True, "first_time"),
+                (ac["hex"], now, now, ac.get("flight"), bool(reasons), ",".join(reasons) or None),
             )
 
 
@@ -154,14 +209,14 @@ def append_interesting_reason(hex_code: str, reason: str):
     type, registration-based watchlist match) without clobbering an
     existing reason found at poll time."""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT interesting_reason FROM aircraft_log WHERE hex = ?", (hex_code,)).fetchone()
         if not row:
             return
-        existing = row["interesting_reason"]
-        combined = f"{existing},{reason}" if existing and reason not in existing else (existing or reason)
+        reasons = merge_reasons(row["interesting_reason"], reason)
         conn.execute(
-            "UPDATE aircraft_log SET is_interesting = 1, interesting_reason = ? WHERE hex = ?",
-            (combined, hex_code),
+            "UPDATE aircraft_log SET is_interesting = ?, interesting_reason = ? WHERE hex = ?",
+            (bool(reasons), ",".join(reasons) or None, hex_code),
         )
 
 
@@ -201,19 +256,20 @@ def get_watchlist() -> list:
 
 
 def match_watchlist_hex(hex_code: str) -> str | None:
+    """Return None on a miss and an empty string for a match without a note."""
     with get_conn() as conn:
         row = conn.execute("SELECT note FROM watchlist WHERE hex = ?", (hex_code,)).fetchone()
-        return row["note"] if row else None
+        return (row["note"] or "") if row else None
 
 
-def match_watchlist_registration(registration: str) -> str | None:
+def match_watchlist_registration(registration: str | None) -> str | None:
     if not registration:
         return None
     with get_conn() as conn:
         row = conn.execute(
             "SELECT note FROM watchlist WHERE registration = ?", (registration.upper(),)
         ).fetchone()
-        return row["note"] if row else None
+        return (row["note"] or "") if row else None
 
 
 def get_cached_meta(hex_code: str) -> dict | None:

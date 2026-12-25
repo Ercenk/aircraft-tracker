@@ -89,7 +89,7 @@ Connections commit on successful completion and close after use.
 | Table | Stored information |
 | --- | --- |
 | `sightings` | Per-poll aircraft position, flight, altitude, ground status, speed, heading, squawk, emergency, distance and timestamp |
-| `aircraft_log` | One summary per hex: first/last seen, sample count, last flight and interesting status/reasons |
+| `aircraft_log` | One summary per hex: first/last seen, sample and visit counts, last flight and interesting status/reasons |
 | `aircraft_meta` | Cached registration, manufacturer, type, owner, photo URLs, fetch time and lookup-failure marker |
 | `flight_routes` | Callsign-keyed origin/destination JSON, fetch time and lookup-failure marker |
 | `watchlist` | Hex and/or registration, optional note and creation time |
@@ -121,7 +121,9 @@ Classification logic exists for:
 
 - Emergency squawks `7500`, `7600` and `7700`.
 - A reported emergency other than `none`.
-- Military aircraft identified by readsb's database flag.
+- Military aircraft identified by readsb's `dbFlags`. Run readsb with
+  `--db-file` pointing to its aircraft database (such as tar1090-db) to
+  populate `dbFlags`.
 - Rotorcraft identified by emitter category `A7`.
 - First sightings.
 - Airborne altitude below 500 feet.
@@ -130,17 +132,22 @@ Classification logic exists for:
 - Hex or registration watchlist matches.
 - Rare types represented by at most two distinct logged aircraft.
 
-**Current persistence differs from this intended classification.**
-[db.py](db.py) accepts the polling classification reason but does not store it.
-Instead, summaries are marked `first_time` on the first sample, unmarked on
-samples 2 through 30, and marked `many_times` above 30 samples. Post-enrichment
-reasons can be appended, but later sightings overwrite them. Startup also
-recomputes all summary reasons using the sample-count rules.
+Poll and enrichment reasons are stored as unique comma-separated tokens and
+survive later polls and restarts. An aircraft is interesting whenever it has at
+least one reason. `first_sighting` remains through the first visit and drops
+when the next visit begins. A visit starts after a gap **greater than 15
+minutes** since the previous sighting; `many_times` starts on visit 11.
+`times_seen` still counts samples. On upgrade, SQLite backfills `visit_count`
+from stored sightings, restores `first_sighting` for aircraft on visit one, and
+replaces legacy sample-based `many_times` flags with visit-based ones. It
+cannot recover other reasons that an older version overwrote.
 
-Watchlist CRUD is implemented, but classification only treats a match as a hit
-when its note is truthy. Therefore an entry with no note does not currently
-produce a watchlist classification reason. Watchlist changes do not immediately
-reclassify existing summaries.
+Hex and registration watchlist entries match even without a note. The reason is
+`watchlist` or `watchlist:<note>`; within the note, literal `%` and commas are
+encoded as `%25` and `%2C` so commas only delimit reason tokens. The watchlist
+endpoint still shows the original note. Registration matching uses first-sighting
+enrichment. Watchlist changes do not immediately reclassify existing summaries
+or remove reasons already recorded.
 
 Heading history lives only in memory and resets on restart. Circling and
 low-altitude flags are heuristics, not authoritative assessments.
@@ -154,7 +161,7 @@ aircraft response models.
 | Method / path | Behavior |
 | --- | --- |
 | `GET /config` | Return configured latitude, longitude and radius |
-| `GET /aircraft/current` | Latest sighting per hex within the last ten seconds, nearest first; return `count` and `aircraft` |
+| `GET /aircraft/current` | Latest sighting per hex within the last ten seconds, nearest first, with `interesting_reason` when present; return `count` and `aircraft` |
 | `GET /aircraft/timeline` | Newest-first sightings; optional `hex`, default `since_hours=24`, default `limit=500`, maximum 5,000; return `count` and `sightings` |
 | `GET /aircraft/interesting` | Flagged summaries seen within the lookback window, default 168 hours, newest first; return `count` and `aircraft` |
 | `GET /aircraft/{hex_code}/info` | Cached or freshly fetched aircraft information with latest available route; may return 404 for unavailable information |
@@ -164,7 +171,8 @@ aircraft response models.
 | `DELETE /watchlist/{entry_id}` | Delete matching entry; currently returns success even if the ID does not exist |
 | `GET /health` | Return `{"status":"ok"}` without checking dependencies or feed freshness |
 
-Counts describe returned records, not total matches before limiting. Timeline
+Aircraft summaries from interesting and history include both `times_seen` and
+`visit_count`. Response counts describe returned records, not total matches before limiting. Timeline
 and history support a limit, not offset/cursor pagination. History limits select
 the oldest records first. Query limits have upper bounds but no explicit
 positive lower bounds in the current code.
@@ -232,30 +240,67 @@ Suggested acceptance checks for a future reliability change:
 | Feed outage | Readiness becomes degraded after 30 seconds without a successful poll; the failure is visible in retained logs; historical endpoints remain available |
 | Recovery | Polling resumes without restart when the feed returns and readiness returns to healthy after a successful poll |
 | Optional enrichment outage | In-range observations continue to be persisted without waiting for the failed enrichment service |
-| Classification persistence | Emergency/watchlist reasons survive later sightings and restart; no-note watchlist entries match |
 | Representative data volume | Measure current/timeline latency against an agreed aircraft load and retention period before setting production thresholds |
 
 ## Running and operating the service
 
 Prerequisites:
 
-- Python supporting the type syntax used in the source (3.10 or later), with
-  `fastapi`, `uvicorn` and `requests` installed.
+- Python 3.10 or later, with dependencies installed from `requirements.txt`.
 - A reachable local readsb/tar1090 feed.
 - Write access to the working directory for SQLite.
 - Outbound access to enrichment services if identification/photos/routes are
   desired.
 
-Run from the repository directory using an environment containing these
-dependencies:
+For a manual run on Linux, from the repository directory:
 
 ```sh
-uvicorn main:app --host 0.0.0.0 --port 8000
+python3 -m venv venv
+venv/bin/python -m pip install -r requirements.txt
+venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 Use one application worker: each worker starts its own polling task, so multiple
 workers would duplicate collection. Binding to `0.0.0.0` exposes the service on
 available interfaces; restrict access using deployment/network controls.
+
+### Raspberry Pi service and updates
+
+On a Pi with systemd, install `python3-venv`, Git, and curl if needed. Run the
+scripts as the non-root account that owns the checkout, not with `sudo`; the
+scripts use `sudo` only for the systemd operations. Stop a manually started
+tracker or other process using the same port before installing.
+
+```sh
+bash scripts/install-service.sh
+bash scripts/update-tracker.sh
+```
+
+The installer creates or updates `aircraft-tracker.service`, uses the checkout
+as its working directory (where `aircraft.db` lives), installs dependencies
+in `venv`, and enables the service on boot. If you reinstall its configuration
+while the service is running, run the updater to apply the new configuration.
+
+To customize the install, set `TRACKER_VENV` (absolute or checkout-relative
+path), `TRACKER_PORT` (default `8000`), and/or `TRACKER_SERVICE` (default
+`aircraft-tracker.service`) before running the installer and keep the same values
+for every update. Keep a custom virtualenv outside the checkout or add it to
+the checkout's `.git/info/exclude`. If the tracker is already managed by a
+compatible systemd service, skip the installer and set these values to match
+the existing service. Set `TRACKER_HEALTH_URL` if the service is not reachable at
+`http://127.0.0.1:<port>/health`.
+
+The updater requires a clean checkout on a branch with a configured upstream.
+It fetches and fast-forwards only, installs dependencies when the manifest has
+changed since the last successful install, restarts the service, and checks
+that systemd reports it active and `/health` responds at the configured URL.
+A dependency install failure leaves the service
+unrestarted; rerun the updater after fixing it. If the API still does not
+respond after restart, inspect `sudo journalctl -u aircraft-tracker.service`
+(or substitute your service name). `/health` checks API responsiveness, not
+receiver-feed freshness.
+
+### Development
 
 Export and check the API schema:
 
@@ -264,9 +309,10 @@ python export_openapi.py
 python export_openapi.py --check
 ```
 
-This repository currently has no dependency manifest, automated test suite,
-service definition or deployment configuration. The commands above describe
-the application entry points, not a verified production deployment.
+With pytest installed, run `python -m pytest -q` for tracker regressions. On a
+Linux development machine with Bash, Git, and `systemd-analyze`, run
+`bash tests/test_install_service.sh` and `bash tests/test_update_tracker.sh` to
+check the deployment helpers without installing or restarting a real service.
 
 ## Scope boundaries
 
