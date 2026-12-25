@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
 
 import db
-from enrich import get_aircraft_info
+from enrich import get_aircraft_info, get_flight_route
 
 # ---- Configure for your setup ----
 HOME_LAT = 33.573146
@@ -79,6 +79,39 @@ def haversine_miles(lat1, lon1, lat2, lon2):
     return 2 * R * math.asin(math.sqrt(a))
 
 
+def number_or_none(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def normalize_readsb_aircraft(raw: dict) -> dict | None:
+    """Normalize both legacy and separate-ground readsb aircraft objects."""
+    hex_code = raw.get("hex")
+    lat = number_or_none(raw.get("lat"))
+    lon = number_or_none(raw.get("lon"))
+    if not isinstance(hex_code, str) or not hex_code or lat is None or lon is None:
+        return None
+
+    alt_baro = raw.get("alt_baro")
+    on_ground = raw.get("ground") is True or alt_baro == "ground"
+    flight = raw.get("flight")
+    squawk = raw.get("squawk")
+    emergency = raw.get("emergency")
+    return {
+        "hex": hex_code.lower(),
+        "flight": flight.strip() or None if isinstance(flight, str) else None,
+        "lat": lat,
+        "lon": lon,
+        "altitude_ft": number_or_none(alt_baro),
+        "on_ground": on_ground,
+        "ground_speed_kt": number_or_none(raw.get("gs")),
+        "track_deg": number_or_none(raw.get("track")),
+        "squawk": squawk if isinstance(squawk, str) else None,
+        "emergency": emergency if isinstance(emergency, str) else None,
+    }
+
+
 def classify_instant(hex_code: str, raw: dict, ac: dict, is_new: bool) -> str | None:
     """Everything decidable at poll time, with no external API call."""
     reasons = []
@@ -86,6 +119,10 @@ def classify_instant(hex_code: str, raw: dict, ac: dict, is_new: bool) -> str | 
     squawk = (ac.get("squawk") or "").strip()
     if squawk in EMERGENCY_SQUAWKS:
         reasons.append(f"emergency_squawk_{squawk}")
+
+    emergency = (ac.get("emergency") or "").strip().lower()
+    if emergency and emergency != "none":
+        reasons.append(f"emergency_{emergency}")
 
     # readsb's bundled aircraft DB flags military registrations directly.
     # dbFlags bit 1 (value 1) = military.
@@ -101,7 +138,7 @@ def classify_instant(hex_code: str, raw: dict, ac: dict, is_new: bool) -> str | 
         reasons.append("first_sighting")
 
     alt = ac.get("altitude_ft")
-    if isinstance(alt, (int, float)) and alt < LOW_ALTITUDE_FT:
+    if not ac.get("on_ground") and isinstance(alt, (int, float)) and alt < LOW_ALTITUDE_FT:
         reasons.append("very_low_altitude")
 
     if is_circling(hex_code, ac.get("track_deg")):
@@ -136,25 +173,23 @@ async def poll_loop():
             resp.raise_for_status()
             data = resp.json()
             for raw in data.get("aircraft", []):
-                lat, lon = raw.get("lat"), raw.get("lon")
-                if lat is None or lon is None:
+                if not isinstance(raw, dict):
                     continue
-                distance = haversine_miles(HOME_LAT, HOME_LON, lat, lon)
+                ac = normalize_readsb_aircraft(raw)
+                if not ac:
+                    continue
+
+                distance = haversine_miles(HOME_LAT, HOME_LON, ac["lat"], ac["lon"])
                 if distance > RADIUS_MILES:
                     continue
 
-                hex_code = raw.get("hex")
+                hex_code = ac["hex"]
                 is_new = not db.hex_seen_before(hex_code)
 
-                ac = {
-                    "hex": hex_code,
-                    "flight": (raw.get("flight") or "").strip() or None,
-                    "lat": lat, "lon": lon,
-                    "altitude_ft": raw.get("alt_baro") if isinstance(raw.get("alt_baro"), (int, float)) else None,
-                    "ground_speed_kt": raw.get("gs"),
-                    "track_deg": raw.get("track"),
-                    "squawk": raw.get("squawk"),
-                }
+                try:
+                    get_flight_route(ac["flight"])
+                except requests.RequestException as e:
+                    print(f"[route] failed for {ac['flight']}: {e}")
                 reason = classify_instant(hex_code, raw, ac, is_new)
                 db.log_sighting(ac, distance, reason)
 
@@ -184,6 +219,84 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Local Aircraft Tracker", lifespan=lifespan)
 
 
+class AirportInfo(BaseModel):
+    country_iso_name: str | None = None
+    country_name: str | None = None
+    elevation: int | None = None
+    iata_code: str | None = None
+    icao_code: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    municipality: str | None = None
+    name: str | None = None
+
+
+class Sighting(BaseModel):
+    id: int
+    hex: str
+    flight: str | None = None
+    lat: float | None = None
+    lon: float | None = None
+    altitude_ft: float | None = None
+    on_ground: bool
+    ground_speed_kt: float | None = None
+    track_deg: float | None = None
+    squawk: str | None = None
+    emergency: str | None = None
+    distance_miles: float | None = None
+    seen_at: float
+    origin: AirportInfo | None = None
+    destination: AirportInfo | None = None
+
+
+class AircraftSummary(BaseModel):
+    hex: str
+    first_seen: float
+    last_seen: float
+    times_seen: int
+    last_flight: str | None = None
+    is_interesting: bool
+    interesting_reason: str | None = None
+    origin: AirportInfo | None = None
+    destination: AirportInfo | None = None
+
+
+class CurrentAircraftResponse(BaseModel):
+    count: int
+    aircraft: list[Sighting]
+
+
+class TimelineResponse(BaseModel):
+    count: int
+    sightings: list[Sighting]
+
+
+class InterestingAircraftResponse(BaseModel):
+    count: int
+    aircraft: list[AircraftSummary]
+
+
+class AircraftHistoryResponse(BaseModel):
+    hex: str
+    summary: AircraftSummary | None
+    sightings: list[Sighting]
+
+
+class AircraftInfoResponse(BaseModel):
+    hex: str | None = None
+    registration: str | None = None
+    manufacturer: str | None = None
+    type_code: str | None = None
+    type_name: str | None = None
+    owner: str | None = None
+    photo_url: str | None = None
+    photo_thumb_url: str | None = None
+    fetched_at: float | None = None
+    lookup_failed: bool | None = None
+    origin: AirportInfo | None = None
+    destination: AirportInfo | None = None
+
+
 @app.get("/config")
 def config():
     return {
@@ -193,13 +306,19 @@ def config():
     }
 
 
-@app.get("/aircraft/current")
+@app.get(
+    "/aircraft/current",
+    response_model=CurrentAircraftResponse,
+    response_model_exclude_none=True,
+)
 def current_aircraft():
     """Aircraft seen within the last 2 poll intervals (i.e. currently in range)."""
     cutoff = time.time() - (POLL_INTERVAL_SECS * 2)
     with db.get_conn() as conn:
         rows = conn.execute(
-            """SELECT s.* FROM sightings s
+            """SELECT s.*, fr.origin_json, fr.destination_json
+               FROM sightings s
+               LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
                INNER JOIN (
                    SELECT hex, MAX(seen_at) AS max_seen FROM sightings GROUP BY hex
                ) latest ON s.hex = latest.hex AND s.seen_at = latest.max_seen
@@ -207,63 +326,99 @@ def current_aircraft():
                ORDER BY s.distance_miles ASC""",
             (cutoff,),
         ).fetchall()
-    return {"count": len(rows), "aircraft": [dict(r) for r in rows]}
+    return {"count": len(rows), "aircraft": [db.add_route_to_record(r) for r in rows]}
 
 
-@app.get("/aircraft/timeline")
+@app.get(
+    "/aircraft/timeline",
+    response_model=TimelineResponse,
+    response_model_exclude_none=True,
+)
 def timeline(
     hex: str | None = Query(None, description="filter to one aircraft"),
     since_hours: float = Query(24, description="how far back to look"),
     limit: int = Query(500, le=5000),
 ):
     cutoff = time.time() - since_hours * 3600
-    query = "SELECT * FROM sightings WHERE seen_at >= ?"
+    query = """SELECT s.*, fr.origin_json, fr.destination_json
+               FROM sightings s
+               LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
+               WHERE s.seen_at >= ?"""
     params: list = [cutoff]
     if hex:
-        query += " AND hex = ?"
+        query += " AND s.hex = ?"
         params.append(hex.lower())
-    query += " ORDER BY seen_at DESC LIMIT ?"
+    query += " ORDER BY s.seen_at DESC LIMIT ?"
     params.append(limit)
     with db.get_conn() as conn:
         rows = conn.execute(query, params).fetchall()
-    return {"count": len(rows), "sightings": [dict(r) for r in rows]}
+    return {"count": len(rows), "sightings": [db.add_route_to_record(r) for r in rows]}
 
 
-@app.get("/aircraft/interesting")
+@app.get(
+    "/aircraft/interesting",
+    response_model=InterestingAircraftResponse,
+    response_model_exclude_none=True,
+)
 def interesting_aircraft(since_hours: float = Query(24 * 7, description="lookback window")):
     cutoff = time.time() - since_hours * 3600
     with db.get_conn() as conn:
         rows = conn.execute(
-            """SELECT * FROM aircraft_log
-               WHERE is_interesting = 1 AND last_seen >= ?
-               ORDER BY last_seen DESC""",
+            """SELECT al.*, fr.origin_json, fr.destination_json
+               FROM aircraft_log al
+               LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(al.last_flight))
+               WHERE al.is_interesting = 1 AND al.last_seen >= ?
+               ORDER BY al.last_seen DESC""",
             (cutoff,),
         ).fetchall()
-    return {"count": len(rows), "aircraft": [dict(r) for r in rows]}
+    return {"count": len(rows), "aircraft": [db.add_route_to_record(r) for r in rows]}
 
 
-@app.get("/aircraft/{hex_code}/info")
+@app.get(
+    "/aircraft/{hex_code}/info",
+    response_model=AircraftInfoResponse,
+    response_model_exclude_none=True,
+)
 def aircraft_info(hex_code: str):
     info = get_aircraft_info(hex_code)
     if not info or (info.get("lookup_failed") and not info.get("registration")):
         raise HTTPException(status_code=404, detail="No info found for this aircraft")
+    route = db.get_latest_route(hex_code)
+    if route:
+        info["origin"] = route["origin"]
+        info["destination"] = route["destination"]
     return info
 
 
-@app.get("/aircraft/{hex_code}/history")
+@app.get(
+    "/aircraft/{hex_code}/history",
+    response_model=AircraftHistoryResponse,
+    response_model_exclude_none=True,
+)
 def aircraft_history(hex_code: str, limit: int = Query(1000, le=10000)):
     with db.get_conn() as conn:
         rows = conn.execute(
-            "SELECT * FROM sightings WHERE hex = ? ORDER BY seen_at ASC LIMIT ?",
+            """SELECT s.*, fr.origin_json, fr.destination_json
+               FROM sightings s
+               LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
+               WHERE s.hex = ?
+               ORDER BY s.seen_at ASC
+               LIMIT ?""",
             (hex_code.lower(), limit),
         ).fetchall()
-        log_row = conn.execute("SELECT * FROM aircraft_log WHERE hex = ?", (hex_code.lower(),)).fetchone()
+        log_row = conn.execute(
+            """SELECT al.*, fr.origin_json, fr.destination_json
+               FROM aircraft_log al
+               LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(al.last_flight))
+               WHERE al.hex = ?""",
+            (hex_code.lower(),),
+        ).fetchone()
     if not rows:
         raise HTTPException(status_code=404, detail="No sightings logged for this aircraft")
     return {
         "hex": hex_code.lower(),
-        "summary": dict(log_row) if log_row else None,
-        "sightings": [dict(r) for r in rows],
+        "summary": db.add_route_to_record(log_row) if log_row else None,
+        "sightings": [db.add_route_to_record(r) for r in rows],
     }
 
 

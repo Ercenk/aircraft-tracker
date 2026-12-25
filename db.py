@@ -1,4 +1,5 @@
 """SQLite schema + helpers for the local aircraft tracker."""
+import json
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -14,9 +15,11 @@ CREATE TABLE IF NOT EXISTS sightings (
     lat REAL,
     lon REAL,
     altitude_ft REAL,
+    on_ground INTEGER NOT NULL DEFAULT 0,
     ground_speed_kt REAL,
     track_deg REAL,
     squawk TEXT,
+    emergency TEXT,
     distance_miles REAL,
     seen_at REAL NOT NULL   -- unix timestamp
 );
@@ -49,6 +52,15 @@ CREATE TABLE IF NOT EXISTS aircraft_meta (
     lookup_failed INTEGER NOT NULL DEFAULT 0
 );
 
+-- Cached origin/destination data keyed by the flight callsign.
+CREATE TABLE IF NOT EXISTS flight_routes (
+    callsign TEXT PRIMARY KEY,
+    origin_json TEXT,
+    destination_json TEXT,
+    fetched_at REAL NOT NULL,
+    lookup_failed INTEGER NOT NULL DEFAULT 0
+);
+
 -- Aircraft you want always flagged as interesting, by hex or registration
 CREATE TABLE IF NOT EXISTS watchlist (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -74,6 +86,27 @@ def get_conn():
 def init_db():
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        sighting_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(sightings)").fetchall()
+        }
+        if "on_ground" not in sighting_columns:
+            conn.execute(
+                "ALTER TABLE sightings ADD COLUMN on_ground INTEGER NOT NULL DEFAULT 0"
+            )
+        if "emergency" not in sighting_columns:
+            conn.execute("ALTER TABLE sightings ADD COLUMN emergency TEXT")
+        conn.execute(
+            """UPDATE aircraft_log
+               SET is_interesting = CASE
+                       WHEN times_seen = 1 OR times_seen > 30 THEN 1
+                       ELSE 0
+                   END,
+                   interesting_reason = CASE
+                       WHEN times_seen = 1 THEN 'first_time'
+                       WHEN times_seen > 30 THEN 'many_times'
+                       ELSE NULL
+                   END"""
+        )
 
 
 def hex_seen_before(hex_code: str) -> bool:
@@ -87,28 +120,32 @@ def log_sighting(ac: dict, distance_miles: float, interesting_reason: str | None
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO sightings
-               (hex, flight, lat, lon, altitude_ft, ground_speed_kt, track_deg, squawk, distance_miles, seen_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (hex, flight, lat, lon, altitude_ft, on_ground, ground_speed_kt,
+                track_deg, squawk, emergency, distance_miles, seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (ac["hex"], ac.get("flight"), ac.get("lat"), ac.get("lon"),
-             ac.get("altitude_ft"), ac.get("ground_speed_kt"), ac.get("track_deg"),
-             ac.get("squawk"), distance_miles, now),
+             ac.get("altitude_ft"), int(ac.get("on_ground", False)),
+             ac.get("ground_speed_kt"), ac.get("track_deg"), ac.get("squawk"),
+             ac.get("emergency"), distance_miles, now),
         )
         existing = conn.execute("SELECT hex FROM aircraft_log WHERE hex = ?", (ac["hex"],)).fetchone()
         if existing:
             conn.execute(
                 """UPDATE aircraft_log
                    SET last_seen = ?, times_seen = times_seen + 1, last_flight = ?,
-                       is_interesting = CASE WHEN ? THEN 1 ELSE is_interesting END,
-                       interesting_reason = CASE WHEN ? THEN ? ELSE interesting_reason END
+                       is_interesting = CASE WHEN times_seen + 1 > 30 THEN 1 ELSE 0 END,
+                       interesting_reason = CASE
+                           WHEN times_seen + 1 > 30 THEN 'many_times'
+                           ELSE NULL
+                       END
                    WHERE hex = ?""",
-                (now, ac.get("flight"), bool(interesting_reason), bool(interesting_reason),
-                 interesting_reason, ac["hex"]),
+                (now, ac.get("flight"), ac["hex"]),
             )
         else:
             conn.execute(
                 """INSERT INTO aircraft_log (hex, first_seen, last_seen, last_flight, is_interesting, interesting_reason)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (ac["hex"], now, now, ac.get("flight"), bool(interesting_reason), interesting_reason),
+                     (ac["hex"], now, now, ac.get("flight"), True, "first_time"),
             )
 
 
@@ -200,3 +237,77 @@ def save_meta(hex_code: str, meta: dict, failed: bool = False):
              meta.get("type_name"), meta.get("owner"), meta.get("photo_url"), meta.get("photo_thumb_url"),
              time.time(), int(failed)),
         )
+
+
+def get_cached_route(callsign: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM flight_routes WHERE callsign = ?", (callsign,)
+        ).fetchone()
+    return route_from_row(row) if row else None
+
+
+def save_route(
+    callsign: str,
+    origin: dict | None,
+    destination: dict | None,
+    failed: bool = False,
+):
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO flight_routes
+               (callsign, origin_json, destination_json, fetched_at, lookup_failed)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(callsign) DO UPDATE SET
+                 origin_json=excluded.origin_json,
+                 destination_json=excluded.destination_json,
+                 fetched_at=excluded.fetched_at,
+                 lookup_failed=excluded.lookup_failed""",
+            (
+                callsign,
+                json.dumps(origin) if origin else None,
+                json.dumps(destination) if destination else None,
+                time.time(),
+                int(failed),
+            ),
+        )
+
+
+def route_from_row(row) -> dict:
+    return {
+        "callsign": row["callsign"],
+        "origin": json.loads(row["origin_json"]) if row["origin_json"] else None,
+        "destination": json.loads(row["destination_json"]) if row["destination_json"] else None,
+        "fetched_at": row["fetched_at"],
+        "lookup_failed": bool(row["lookup_failed"]),
+    }
+
+
+def add_route_to_record(row) -> dict:
+    record = dict(row)
+    origin_json = record.pop("origin_json", None)
+    destination_json = record.pop("destination_json", None)
+    if origin_json:
+        record["origin"] = json.loads(origin_json)
+    if destination_json:
+        record["destination"] = json.loads(destination_json)
+    return record
+
+
+def get_latest_route(hex_code: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            """SELECT fr.*
+               FROM sightings s
+               JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
+               WHERE s.hex = ?
+               ORDER BY s.seen_at DESC
+               LIMIT 1""",
+            (hex_code.lower(),),
+        ).fetchone()
+    if not row:
+        return None
+    route = route_from_row(row)
+    if not route["origin"] and not route["destination"]:
+        return None
+    return route
