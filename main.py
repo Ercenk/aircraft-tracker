@@ -22,17 +22,28 @@ Endpoints:
     GET /aircraft/{hex}/history        - all logged sightings for one hex
 """
 import asyncio
+import logging
 import math
+import os
 import time
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Literal
 
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import db
-from enrich import get_aircraft_info, get_flight_route
+from enrich import (
+    get_aircraft_info,
+    get_flight_route,
+    metadata_lookup_due,
+    normalize_callsign,
+    route_lookup_due,
+)
 
 # ---- Configure for your setup ----
 HOME_LAT = 33.573146
@@ -40,6 +51,12 @@ HOME_LON = -117.740151
 RADIUS_MILES = 3.0
 READSB_URL = "http://localhost/tar1090/data/aircraft.json"
 POLL_INTERVAL_SECS = 5
+READSB_TIMEOUT = (0.5, 1.5)
+READSB_RETRY_DELAY = 0.2
+LOOKUP_QUEUE_SIZE = 128
+SLOW_POLL_SECONDS = 1.0
+SLOW_API_SECONDS = 1.0
+logger = logging.getLogger("tracker")
 
 # Squawk codes that are always "interesting"
 EMERGENCY_SQUAWKS = {"7500", "7600", "7700"}
@@ -166,57 +183,184 @@ def classify_after_enrichment(hex_code: str, info: dict):
         db.append_interesting_reason(hex_code, reason)
 
 
-async def poll_loop():
-    while True:
+def fetch_readsb() -> list:
+    for attempt in range(2):
         try:
-            resp = requests.get(READSB_URL, timeout=3)
-            resp.raise_for_status()
-            data = resp.json()
-            for raw in data.get("aircraft", []):
-                if not isinstance(raw, dict):
+            response = requests.get(READSB_URL, timeout=READSB_TIMEOUT)
+            response.raise_for_status()
+            break
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if attempt or not (status == 429 or 500 <= status < 600):
+                raise
+            logger.debug("Retrying readsb fetch after HTTP %s", status)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt:
+                raise
+            logger.debug("Retrying readsb fetch: %s", exc)
+        time.sleep(READSB_RETRY_DELAY)
+
+    payload = response.json()
+    if not isinstance(payload, dict) or not isinstance(payload.get("aircraft"), list):
+        raise requests.exceptions.InvalidJSONError("readsb response does not contain an aircraft array")
+    return payload["aircraft"]
+
+
+Lookup = tuple[Literal["metadata", "route"], str]
+
+
+def poll_once() -> tuple[int, set[Lookup]]:
+    lookups: set[Lookup] = set()
+    retained = 0
+    for raw in fetch_readsb():
+        if not isinstance(raw, dict):
+            continue
+        ac = normalize_readsb_aircraft(raw)
+        if not ac:
+            continue
+        distance = haversine_miles(HOME_LAT, HOME_LON, ac["lat"], ac["lon"])
+        if distance > RADIUS_MILES:
+            continue
+
+        hex_code = ac["hex"]
+        first_seen = db.get_first_seen(hex_code)
+        is_new = first_seen is None
+        db.log_sighting(ac, distance, classify_instant(hex_code, raw, ac, is_new))
+        retained += 1
+
+        cached = db.get_cached_meta(hex_code)
+        if metadata_lookup_due(cached) and (
+            first_seen is None or cached is None or cached["lookup_failed"] or cached["fetched_at"] < first_seen
+        ):
+            lookups.add(("metadata", hex_code))
+        elif is_new and cached is not None:
+            classify_after_enrichment(hex_code, cached)
+
+        callsign = normalize_callsign(ac["flight"])
+        if callsign and route_lookup_due(callsign):
+            lookups.add(("route", callsign))
+    return retained, lookups
+
+
+def run_lookup(item: Lookup):
+    kind, key = item
+    if kind == "metadata":
+        classify_after_enrichment(key, get_aircraft_info(key))
+    else:
+        get_flight_route(key)
+
+
+async def lookup_loop(queue: asyncio.Queue[Lookup | None], pending: set[Lookup]):
+    while (item := await queue.get()) is not None:
+        try:
+            await asyncio.to_thread(run_lookup, item)
+        except Exception:
+            logger.exception("Unexpected %s lookup failure for %s", *item)
+        finally:
+            pending.remove(item)
+
+
+async def poll_loop(stop: asyncio.Event, queue: asyncio.Queue[Lookup | None], pending: set[Lookup]):
+    while not stop.is_set():
+        started = time.monotonic()
+        retained = 0
+        try:
+            retained, lookups = await asyncio.to_thread(poll_once)
+            if stop.is_set():
+                break
+            dropped = 0
+            for item in sorted(lookups):
+                if item in pending:
                     continue
-                ac = normalize_readsb_aircraft(raw)
-                if not ac:
+                if queue.full():
+                    dropped += 1
                     continue
+                queue.put_nowait(item)
+                pending.add(item)
+            if dropped:
+                logger.warning("Lookup queue full; skipped %d optional lookups", dropped)
+        except requests.RequestException as exc:
+            logger.warning("Readsb poll failed: %s", exc)
+        except Exception:
+            logger.exception("Unexpected poll failure")
+        finally:
+            elapsed = time.monotonic() - started
+            level = logging.WARNING if elapsed > SLOW_POLL_SECONDS else logging.DEBUG
+            logger.log(level, "Poll elapsed %.3fs; %d sightings stored", elapsed, retained)
 
-                distance = haversine_miles(HOME_LAT, HOME_LON, ac["lat"], ac["lon"])
-                if distance > RADIUS_MILES:
-                    continue
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=POLL_INTERVAL_SECS)
+        except asyncio.TimeoutError:
+            pass
 
-                hex_code = ac["hex"]
-                is_new = not db.hex_seen_before(hex_code)
 
-                try:
-                    get_flight_route(ac["flight"])
-                except requests.RequestException as e:
-                    print(f"[route] failed for {ac['flight']}: {e}")
-                reason = classify_instant(hex_code, raw, ac, is_new)
-                db.log_sighting(ac, distance, reason)
-
-                if is_new:
-                    # Look up registration/type/photo once, then reclassify
-                    # for rare-type and registration-based watchlist hits.
-                    try:
-                        info = get_aircraft_info(hex_code)
-                        classify_after_enrichment(hex_code, info)
-                    except Exception as e:
-                        print(f"[enrich] failed for {hex_code}: {e}")
-        except requests.RequestException as e:
-            print(f"[poll] could not reach readsb: {e}")
-        except Exception as e:
-            print(f"[poll] unexpected error: {e}")
-        await asyncio.sleep(POLL_INTERVAL_SECS)
+@contextmanager
+def tracker_logging():
+    path = Path(os.environ.get("TRACKER_LOG_PATH") or "logs/tracker.log")
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    original_level, original_propagation = logger.level, logger.propagate
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(console)
+    logger.propagate = False
+    file_handler = None
+    try:
+        logger.setLevel(os.environ.get("TRACKER_LOG_LEVEL", "INFO").upper())
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        except OSError as exc:
+            logger.warning("File logging unavailable at %s; using console only: %s", path, exc)
+        else:
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
+        yield
+    finally:
+        if file_handler is not None:
+            logger.removeHandler(file_handler)
+            file_handler.close()
+        logger.removeHandler(console)
+        console.close()
+        logger.setLevel(original_level)
+        logger.propagate = original_propagation
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db()
-    task = asyncio.create_task(poll_loop())
-    yield
-    task.cancel()
+    with tracker_logging():
+        db.init_db()
+        stop = asyncio.Event()
+        queue: asyncio.Queue[Lookup | None] = asyncio.Queue(maxsize=LOOKUP_QUEUE_SIZE)
+        pending: set[Lookup] = set()
+        poller = asyncio.create_task(poll_loop(stop, queue, pending))
+        worker = asyncio.create_task(lookup_loop(queue, pending))
+        try:
+            yield
+        finally:
+            stop.set()
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait(None)
+            await asyncio.gather(poller, worker)
 
 
 app = FastAPI(title="Local Aircraft Tracker", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def log_slow_api_requests(request: Request, call_next):
+    started = time.monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed > SLOW_API_SECONDS:
+            route = request.scope.get("route")
+            path = route.path if route is not None else "<unmatched>"
+            logger.warning("Slow API request: %s %s -> %d in %.3fs", request.method, path, status, elapsed)
 
 
 class AirportInfo(BaseModel):

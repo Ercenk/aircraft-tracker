@@ -161,10 +161,10 @@ def backfill_visits(conn: sqlite3.Connection):
         )
 
 
-def hex_seen_before(hex_code: str) -> bool:
+def get_first_seen(hex_code: str) -> float | None:
     with get_conn() as conn:
-        row = conn.execute("SELECT 1 FROM aircraft_log WHERE hex = ?", (hex_code,)).fetchone()
-        return row is not None
+        row = conn.execute("SELECT first_seen FROM aircraft_log WHERE hex = ?", (hex_code,)).fetchone()
+        return row["first_seen"] if row else None
 
 
 def log_sighting(ac: dict, distance_miles: float, interesting_reason: str | None):

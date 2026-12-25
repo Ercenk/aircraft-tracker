@@ -25,16 +25,15 @@ Local readsb decoder
 tar1090 web server: /tar1090/data/aircraft.json
         |
         v
-FastAPI background polling loop
+FastAPI background polling worker
   - normalize observations
   - calculate distance and filter
-  - look up cached flight routes
   - classify and persist sightings
-  - enrich newly observed aircraft
+  - queue optional route and aircraft lookups
         |
         +---- SQLite: sightings, summaries, caches, watchlist
         |
-        +---- External enrichment services
+        +---- Separate bounded worker for external enrichment
                 - hexdb.io: aircraft identification
                 - planespotters.net: aircraft photos
                 - adsbdb.com: callsign origin/destination
@@ -60,10 +59,12 @@ Map users ------> separately installed tar1090
 
 - On application startup, initialize the database and launch a background
   polling task.
-- Fetch `http://localhost/tar1090/data/aircraft.json` with a three-second
-  request timeout.
-- Process aircraft sequentially, then sleep for five seconds. The actual
-  interval is processing time **plus** this sleep, not a guaranteed
+- One poller fetches `http://localhost/tar1090/data/aircraft.json` off the
+  API event loop. The request has a 0.5-second connect timeout and a
+  1.5-second read timeout, with one retry after a connection failure, timeout,
+  HTTP 429, or HTTP 5xx.
+- Persist sightings sequentially, then sleep for five seconds. The actual
+  interval is fetch and processing time **plus** this sleep, not a guaranteed
   five-second sampling rate.
 - Require a nonempty aircraft hex identifier and finite numeric latitude and
   longitude. Ignore invalid observations.
@@ -101,10 +102,15 @@ automatic pruning, archival or backup workflow.
 
 - Newly observed aircraft trigger identification and photo lookups after their
   first sighting is stored. The info endpoint can also trigger these lookups.
-- Aircraft metadata uses a 30-day cache, including failed lookups.
-- Each identification and photo request has a four-second timeout.
-- Flight route lookup is attempted for every retained observation, but cached
-  results avoid repeated external requests.
+- A separate worker handles optional lookups. The queue holds up to 128
+  pending lookups, deduplicated by aircraft hex or normalized callsign.
+  If the queue is full, the tracker logs the skipped lookups and still
+  persists every retained sighting. A later poll can queue missing lookups.
+- Successful aircraft metadata is cached for 30 days. Failed lookups use a
+  one-hour cooldown per aircraft.
+- External HTTP requests use a one-second connect and two-second read timeout.
+  These are network idle timeouts, not hard total response deadlines; an
+  in-flight request can delay graceful shutdown if a peer trickles data.
 - Callsigns are uppercased and stripped of nonalphanumeric characters before
   route lookup.
 - Route results and not-found results are cached for 24 hours; request failures
@@ -112,8 +118,8 @@ automatic pruning, archival or backup workflow.
 - Routes are joined to sightings and summaries when served. They are not
   immutable route snapshots for each historical sighting: refreshing a callsign
   cache can change the route shown against older observations.
-- Missing enrichment does not intentionally prevent the basic sighting record
-  from being stored, although route lookup occurs before sighting persistence.
+- A slow provider can delay other optional lookups, but does not delay
+  storing new sightings or handling API requests on the event loop.
 
 ### 4. Interesting aircraft and watchlist
 
@@ -182,65 +188,36 @@ configuration is implemented. Network exposure must be controlled separately.
 
 ## Error tracking and responsiveness
 
-### What exists today
+The tracker logs readsb and enrichment failures, queue saturation, polls
+longer than one second, and API requests slower than one second. It does not
+add tracker log entries for every successful request; Uvicorn's existing access
+log is separate. Poll timing for every iteration is available by setting
+`TRACKER_LOG_LEVEL=DEBUG` temporarily.
 
-- Poll failures and some route/enrichment failures are printed to standard
-  output with `[poll]`, `[route]` or `[enrich]` prefixes.
-- Failure markers are stored in enrichment cache rows.
-- Expected API errors use FastAPI HTTP errors.
-- `/health` confirms only that its request handler can respond.
+By default the tracker writes to `logs/tracker.log` in the checkout and to
+the console (captured by journald under systemd). The file rotates at 2 MiB
+with three backups. If the file cannot be opened, the tracker warns and
+continues with console logging. To watch either log from the Pi:
 
-There is no implemented structured logging, error-event database, metrics,
-request correlation, poll heartbeat, alerting or frontend error collection.
-Whether stdout and server errors are retained depends on deployment logging,
-which is not defined in this repository. Some identification failures are
-converted to cache flags without logging; photo request failures are ignored.
+```sh
+tail -F logs/tracker.log
+sudo journalctl -u aircraft-tracker.service -f
+```
 
-### Plausible causes of unresponsiveness
+Set `TRACKER_LOG_PATH` to a path writable by the tracker account to change
+the location. Under systemd, use `sudo systemctl edit aircraft-tracker.service`
+with a drop-in such as the following, then restart the service:
 
-These are source-level risks, not confirmed incident findings:
+```ini
+[Service]
+Environment=TRACKER_LOG_PATH=/absolute/path/to/tracker.log
+```
 
-1. **Event-loop blocking:** the asynchronous polling loop directly executes
-   synchronous HTTP requests and SQLite operations. While these run, the
-   event loop cannot reliably schedule API work.
-2. **Sequential enrichment:** route misses and new-aircraft identification/photo
-   lookups accumulate delay as the number of aircraft increases. Configured
-   request timeouts are not a hard end-to-end poll deadline.
-3. **Freshness mismatch:** a poll delayed beyond ten seconds can make the
-   current-aircraft endpoint appear empty despite receiver activity.
-4. **Growing database workload:** sightings accumulate without retention;
-   the current-aircraft query aggregates latest sightings across the full
-   history. No workload benchmark has been performed.
-5. **SQLite contention:** polling and request handlers use separate connections,
-   with no explicit WAL configuration or contention monitoring.
-
-API stalls and tar1090 map freezes must be investigated separately. This
-repository does not establish whether they share a cause.
-
-### Proposed reliability requirements (not yet implemented)
-
-- Move blocking collection/enrichment work off the API event loop, or use
-  asynchronous I/O with bounded concurrency.
-- Track last poll attempt/success, duration, input and retained counts,
-  consecutive failures and last error.
-- Separate liveness from readiness; report degraded readiness when no
-  successful poll has occurred for 30 seconds, even if cached history exists.
-- Emit structured, timestamped errors with operation, exception details and
-  stack traces for unexpected failures. Do not log credentials.
-- Record request latency, HTTP failures, database lock failures and enrichment
-  dependency latency/failures.
-- Keep sighting persistence independent of optional enrichment availability.
-- Establish explicit retention, backup and deployment-log policies.
-
-Suggested acceptance checks for a future reliability change:
-
-| Scenario | Proposed acceptance criterion |
-| --- | --- |
-| Slow external enrichment | With five concurrent clients over 60 seconds, `/health` and `/config` each have p95 latency below one second while dependencies are deliberately delayed |
-| Feed outage | Readiness becomes degraded after 30 seconds without a successful poll; the failure is visible in retained logs; historical endpoints remain available |
-| Recovery | Polling resumes without restart when the feed returns and readiness returns to healthy after a successful poll |
-| Optional enrichment outage | In-range observations continue to be persisted without waiting for the failed enrichment service |
-| Representative data volume | Measure current/timeline latency against an agreed aircraft load and retention period before setting production thresholds |
+`/health` still checks API responsiveness, not receiver feed freshness. If
+polls fall behind, `/aircraft/current` can return an empty list after its
+ten-second lookback. SQLite contention and the cost of scanning accumulated
+sightings are separate risks. The change does not establish whether any
+remaining kiosk or tar1090 connection drops originate in the tracker.
 
 ## Running and operating the service
 
@@ -249,6 +226,7 @@ Prerequisites:
 - Python 3.10 or later, with dependencies installed from `requirements.txt`.
 - A reachable local readsb/tar1090 feed.
 - Write access to the working directory for SQLite.
+- Write access to the tracker log path.
 - Outbound access to enrichment services if identification/photos/routes are
   desired.
 
@@ -309,7 +287,8 @@ python export_openapi.py
 python export_openapi.py --check
 ```
 
-With pytest installed, run `python -m pytest -q` for tracker regressions. On a
+Install the development dependencies with `python -m pip install -r
+requirements-dev.txt`, then run `python -m pytest -q` for tracker regressions. On a
 Linux development machine with Bash, Git, and `systemd-analyze`, run
 `bash tests/test_install_service.sh` and `bash tests/test_update_tracker.sh` to
 check the deployment helpers without installing or restarting a real service.
