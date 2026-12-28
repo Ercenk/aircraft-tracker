@@ -56,7 +56,7 @@ scope. The table order is the precedence order. Rank 1 is highest.
 | 10 | `unusual_behaviour` | Unusual behaviour | slate `#475569` | Circling or very low altitude in any sighting of the latest visit | Latest visit |
 | 11 | `helicopter` | Helicopter | slate `#475569` | Emitter category `A7` was reported in any sighting | Airframe |
 | 12 | `new` | New | grey `#6b7280` | No visit ended within 30 days before the latest visit started | Latest visit |
-| 13 | `regular` | Regular | grey `#6b7280` | At least 10 visits started in the 30-day window that ends when the latest visit starts | Latest visit |
+| 13 | `regular` | Regular | grey `#6b7280` | At least 10 visits in the last 30 days, evaluated when the latest visit starts (the window ending at that start, including the latest visit) | Latest visit |
 
 Pill text is white. Each colour has at least 4.5:1 contrast with white. Rare
 type, Unusual behaviour and Helicopter share slate; New and Regular share grey.
@@ -74,8 +74,9 @@ Rules:
 - `notable` applies only when plane-alert contributes none of `military`,
   `police`, `firefighting`, `medical` or `government`. A readsb-only military
   flag does not suppress `notable` for a `Civ` plane-alert row.
-- `new` and `regular` cannot apply together. `new` means the 30-day window has
-  one visit, while `regular` needs ten.
+- `new` and `regular` cannot apply together. Both are evaluated at the start
+  of the latest visit: `new` means no other visit falls in the preceding 30
+  days, while `regular` needs ten visits there, including the latest one.
 - Airframe-scoped categories remain until their source changes. Watchlist and
   plane-alert categories are evaluated when a response is built, so removing a
   watchlist entry or a plane-alert row removes the category. Readsb military,
@@ -222,16 +223,26 @@ Derived values for an aircraft with latest visit `L`:
 - `new`: no other visit of that hex has `ended_at > L.started_at - 2,592,000`
   (30 × 86,400 seconds). A previous visit ending exactly 30 days earlier
   therefore makes the aircraft `new`. One ending a second later prevents it.
-- `visits_30d`: the number of that hex's visits with
+- `regular`: the number of that hex's visits with
   `started_at > L.started_at - 2,592,000` and `started_at <= L.started_at`,
-  including `L`.
-- `regular`: `visits_30d >= REGULAR_VISIT_THRESHOLD` (10). Exactly 10 visits
-  qualifies.
+  including `L`, is at least `REGULAR_VISIT_THRESHOLD` (10). Exactly 10 visits
+  qualifies. The result is fixed for the duration of `L` and recalculated only
+  when the next visit starts, like `new`.
+- `visits_30d`: the number of that hex's visits with
+  `started_at > now - 2,592,000`, where `now` is the time the response is
+  built. It is a rolling count over the current 30 days, not a stored value.
+  It falls as old visits leave the window, and is 0 for an aircraft that has
+  not visited in the last 30 days.
 
-`visits_30d` measures the 30-day window ending when the latest visit starts,
-not the 30 days before now. This keeps the column and the `regular` category
-consistent for aircraft that left days ago. The dashboard and README label it
-"Visits (30 days)" and explain the window.
+The two values use different end points on purpose. `regular` describes the
+latest visit, as the approved per-visit rule requires. `visits_30d` is the
+dashboard's "Visits (30 days)" column and must stay current. While an aircraft
+is in range, its latest visit started at most minutes ago, so the two counts
+agree to within the visits that left the window since that visit started.
+After the aircraft leaves, the column keeps falling while `regular` keeps its
+value from the last visit. For example, an aircraft last seen 20 days ago
+after 10 visits stays `regular`, but shows only the visits from the last 30
+days. The README documents both windows.
 
 ### Migration and backfill
 
@@ -266,8 +277,10 @@ Later startups do not modify visits or categories.
 The tracker has no retention today. Visits are the durable record. After
 migration, nothing recomputes visits from `sightings`, so deleting old
 sightings does not change visits, `visit_count`, `new`, `regular` or
-`visits_30d`. A future retention policy may prune `visits` only when every
-remaining hex still has its visits from the last 30 days. Removing older visits
+`visits_30d`. A future retention policy may prune `visits` only if it keeps,
+for every hex, each visit that started in the last 30 days (for `visits_30d`)
+and each visit that started or ended in the 30 days before its latest visit
+started (for `new` and `regular`). Removing older visits
 lowers lifetime `visit_count` only. If a hex's sightings are pruned before
 migration, it gets the synthetic visit from step 3.
 
@@ -405,8 +418,13 @@ Tracker (pytest, temporary SQLite, no network):
   military details.
 - Make a previous visit end exactly 30 days before the latest visit starts and
   assert `new`; one second later, assert not `new`.
-- Assert `regular` with exactly 10 visits in the window and not with 9. Check
-  that `visits_30d` matches.
+- Assert `regular` with exactly 10 visits in the window ending at the latest
+  visit start and not with 9. Assert that a visit starting exactly 30 days
+  before the latest visit start is outside the window.
+- With a stubbed clock, assert that `visits_30d` counts visits started in the
+  30 days before the response, drops a visit exactly 30 days after it started,
+  and is 0 after 30 days of absence, while `regular` stays unchanged until a
+  new visit starts.
 - Test that a 900-second gap extends a visit and a 901-second gap starts one,
   and that visit-scoped emergency and unusual details reset on the new visit.
 - Backfill from the current schema with visits, legacy tokens, no-sightings
