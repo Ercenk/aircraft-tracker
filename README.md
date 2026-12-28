@@ -48,6 +48,8 @@ Map users ------> separately installed tar1090
 | --- | --- |
 | [main.py](main.py) | Configuration, background polling, normalization, classification, API models and endpoints |
 | [db.py](db.py) | SQLite initialization, transactions, sightings, summaries, watchlist and caches |
+| [categories.py](categories.py) | Category identifiers, precedence, details and legacy reason tokens |
+| [plane_alert.py](plane_alert.py) | plane-alert-db download, validation and weekly refresh worker |
 | [enrich.py](enrich.py) | External aircraft/photo/route lookups and cache policy |
 | [export_openapi.py](export_openapi.py) | Export or check the generated API contract |
 | [openapi.json](openapi.json) | Checked-in OpenAPI schema |
@@ -90,13 +92,18 @@ Connections commit on successful completion and close after use.
 | Table | Stored information |
 | --- | --- |
 | `sightings` | Per-poll aircraft position, flight, altitude, ground status, speed, heading, squawk, emergency, distance and timestamp |
-| `aircraft_log` | One summary per hex: first/last seen, sample and visit counts, last flight and interesting status/reasons |
+| `aircraft_log` | One summary per hex: first/last seen, sample and lifetime visit counts, last flight, latest visit, sticky airframe facts (readsb military, helicopter, rare type, readsb registration), and legacy `is_interesting`/`interesting_reason` columns that are no longer maintained |
+| `visits` | One row per continuous stay in range: start, end, sample count, and the visit's emergency and unusual-behaviour details |
+| `plane_alert`, `plane_alert_meta` | Last good copy of plane-alert-db (hex, `#CMPG` tag, Category), with source URL, ETag, fetch time and row count |
 | `aircraft_meta` | Cached registration, manufacturer, type, owner, photo URLs, fetch time and lookup-failure marker |
 | `flight_routes` | Callsign-keyed origin/destination JSON, fetch time and lookup-failure marker |
 | `watchlist` | Hex and/or registration, optional note and creation time |
 
-Indexes exist on sighting hex and timestamp. There is no implemented retention,
-automatic pruning, archival or backup workflow.
+Indexes exist on sighting hex and timestamp, and on visit hex and start time.
+There is no implemented retention, automatic pruning, archival or backup
+workflow. Visits are the durable record of presence: once migrated, they are
+never rebuilt from `sightings`, so pruning old sightings would not change
+visits or categories.
 
 ### 3. Enrichment
 
@@ -121,39 +128,66 @@ automatic pruning, archival or backup workflow.
 - A slow provider can delay other optional lookups, but does not delay
   storing new sightings or handling API requests on the event loop.
 
-### 4. Interesting aircraft and watchlist
+### 4. Aircraft categories and watchlist
 
-Classification logic exists for:
+Each aircraft gets an ordered list of categories; the first is its
+`primary_category`. An aircraft is interesting exactly when it has at least
+one category. The tracker defines the order once ([categories.py](categories.py))
+and publishes it as the `CategoryId` enum and `GET /categories`.
 
-- Emergency squawks `7500`, `7600` and `7700`.
-- A reported emergency other than `none`.
-- Military aircraft identified by readsb's `dbFlags`. Run readsb with
-  `--db-file` pointing to its aircraft database (such as tar1090-db) to
-  populate `dbFlags`.
-- Rotorcraft identified by emitter category `A7`.
-- First sightings.
-- Airborne altitude below 500 feet.
-- Possible circling, approximated by circular heading variation greater than
-  40 degrees across six heading samples.
-- Hex or registration watchlist matches.
-- Rare types represented by at most two distinct logged aircraft.
+| Rank | Identifier | Applies when | Scope |
+| --- | --- | --- | --- |
+| 1 | `emergency` | Squawk 7500/7600/7700, or a readsb `emergency` other than `none`, in the latest visit | Latest visit |
+| 2 | `watchlist` | A watchlist entry matches the hex, or the registration from readsb `r` or cached metadata | Airframe |
+| 3 | `military` | readsb `dbFlags` bit 1 was ever set, or the plane-alert tag is `Mil` | Airframe |
+| 4 | `police` | Plane-alert tag `Pol` | Airframe |
+| 5 | `firefighting` | Plane-alert Category `Aerial Firefighter` or `Fire Fighting` | Airframe |
+| 6 | `medical` | Plane-alert Category `Flying Doctors` | Airframe |
+| 7 | `government` | Plane-alert tag `Gov` | Airframe |
+| 8 | `notable` | In plane-alert, but none of ranks 3–7 came from plane-alert | Airframe |
+| 9 | `rare_type` | After first-sighting enrichment, the type was logged for two or fewer aircraft | Airframe |
+| 10 | `unusual_behaviour` | Circling or airborne below 500 ft in the latest visit | Latest visit |
+| 11 | `helicopter` | Emitter category `A7` was ever reported | Airframe |
+| 12 | `new` | No other visit ended in the 30 days before the latest visit started | Latest visit |
+| 13 | `regular` | At least 10 visits started in the 30 days up to the latest visit's start | Latest visit |
 
-Poll and enrichment reasons are stored as unique comma-separated tokens and
-survive later polls and restarts. An aircraft is interesting whenever it has at
-least one reason. `first_sighting` remains through the first visit and drops
-when the next visit begins. A visit starts after a gap **greater than 15
-minutes** since the previous sighting; `many_times` starts on visit 11.
-`times_seen` still counts samples. On upgrade, SQLite backfills `visit_count`
-from stored sightings, restores `first_sighting` for aircraft on visit one, and
-replaces legacy sample-based `many_times` flags with visit-based ones. It
-cannot recover other reasons that an older version overwrote.
+Each category carries `details`: emergency triggers (`squawk_7700`,
+`general`), watchlist notes (raw text, in watchlist order), the military
+source (`readsb`, `plane-alert`), the plane-alert Category for ranks 4–8, the
+rare ICAO type code, or `circling`/`very_low_altitude`.
 
-Hex and registration watchlist entries match even without a note. The reason is
-`watchlist` or `watchlist:<note>`; within the note, literal `%` and commas are
-encoded as `%25` and `%2C` so commas only delimit reason tokens. The watchlist
-endpoint still shows the original note. Registration matching uses first-sighting
-enrichment. Watchlist changes do not immediately reclassify existing summaries
-or remove reasons already recorded.
+A visit starts after a gap **greater than 15 minutes** since the aircraft's
+previous sighting. `times_seen` counts samples and `visit_count` counts
+lifetime visits. `visits_30d` counts visits that started in the 30 days before
+the response, so it keeps falling after an aircraft leaves; `new` and
+`regular` are fixed when a visit starts. An aircraft last seen 20 days ago
+after 10 visits therefore stays `regular` while its 30-day count drops.
+Emergency and unusual behaviour from an earlier visit do not carry over.
+
+Military via readsb requires readsb to run with `--db-file` pointing to its
+aircraft database (such as tar1090-db) so `dbFlags` and `r` are present.
+Watchlist and plane-alert categories are evaluated when a response is built,
+so removing a watchlist entry or a plane-alert row removes the category.
+Watchlist entries match without a note.
+
+**Plane-alert data.** A background worker downloads
+[plane-alert-db](https://github.com/sdr-enthusiasts/plane-alert-db)
+(`plane-alert-db.csv`) after startup, then weekly, using the stored ETag; after
+a failure it retries hourly. Downloads are capped at 20 MB and 120 seconds,
+and a file with missing columns or fewer than 1,000 valid rows is rejected.
+The last good copy is kept in SQLite, and polling and the API never wait for
+the download. Until the first download succeeds, plane-alert categories are
+absent. The data is not committed to this repository; plane-alert-db is
+available under the Open Database License 1.0, with contents under the
+Database Contents License.
+
+**Upgrade migration.** The first start of this version (SQLite
+`user_version` below 2) backfills `visits` from stored sightings using the
+same 15-minute gap, rebuilding emergency and low-altitude details. A summary
+without sightings gets one visit from first to last seen. Military,
+helicopter, the first rare type and circling are copied from the old
+`interesting_reason` tokens. The migration runs once, in one transaction;
+later starts do not rewrite visits or categories.
 
 Heading history lives only in memory and resets on restart. Circling and
 low-altitude flags are heuristics, not authoritative assessments.
@@ -167,9 +201,10 @@ aircraft response models.
 | Method / path | Behavior |
 | --- | --- |
 | `GET /config` | Return configured latitude, longitude and radius |
-| `GET /aircraft/current` | Latest sighting per hex within the last ten seconds, nearest first, with `interesting_reason` when present; return `count` and `aircraft` |
+| `GET /categories` | Category identifiers, labels and ranks in precedence order |
+| `GET /aircraft/current` | Latest sighting per hex within the last ten seconds, nearest first, with categories; return `count` and `aircraft` |
 | `GET /aircraft/timeline` | Newest-first sightings; optional `hex`, default `since_hours=24`, default `limit=500`, maximum 5,000; return `count` and `sightings` |
-| `GET /aircraft/interesting` | Flagged summaries seen within the lookback window, default 168 hours, newest first; return `count` and `aircraft` |
+| `GET /aircraft/interesting` | Summaries with at least one category seen within the lookback window, default 168 hours, newest first; return `count` and `aircraft` |
 | `GET /aircraft/{hex_code}/info` | Cached or freshly fetched aircraft information with latest available route; may return 404 for unavailable information |
 | `GET /aircraft/{hex_code}/history` | Summary and oldest-first sightings, default `limit=1000`, maximum 10,000; return 404 when no sightings exist |
 | `POST /watchlist` | Add an entry with hex and/or registration and optional note; return 400 if neither identifier is supplied |
@@ -177,8 +212,14 @@ aircraft response models.
 | `DELETE /watchlist/{entry_id}` | Delete matching entry; currently returns success even if the ID does not exist |
 | `GET /health` | Return `{"status":"ok"}` without checking dependencies or feed freshness |
 
-Aircraft summaries from interesting and history include both `times_seen` and
-`visit_count`. Response counts describe returned records, not total matches before limiting. Timeline
+Current aircraft and summaries (interesting, history) include `categories`
+(each `{id, label, details}`), `primary_category` (always present; `null` when
+there are no categories) and `visits_30d`. Summaries also include
+`times_seen`, `visit_count` and `is_interesting` (true when any category
+applies). `interesting_reason` is deprecated and kept for one release for older
+dashboards: it is derived from the categories, with `first_sighting` renamed to
+`new` and `many_times` to `regular`, and omitted when there are no categories.
+Deploy the tracker before the dashboard. Response counts describe returned records, not total matches before limiting. Timeline
 and history support a limit, not offset/cursor pagination. History limits select
 the oldest records first. Query limits have upper bounds but no explicit
 positive lower bounds in the current code.
@@ -272,6 +313,11 @@ The updater requires a clean checkout on a branch with a configured upstream.
 It fetches and fast-forwards only, installs dependencies when the manifest has
 changed since the last successful install, restarts the service, and checks
 that systemd reports it active and `/health` responds at the configured URL.
+It waits up to two minutes for `/health` (60 attempts, two seconds apart),
+because the first start after an upgrade can run a database migration; set
+`TRACKER_HEALTH_ATTEMPTS` to change this. The categories upgrade needs no
+extra steps on the Pi: the migration runs on startup, and the plane-alert list
+downloads in the background over outbound HTTPS to `raw.githubusercontent.com`.
 A dependency install failure leaves the service
 unrestarted; rerun the updater after fixing it. If the API still does not
 respond after restart, inspect `sudo journalctl -u aircraft-tracker.service`

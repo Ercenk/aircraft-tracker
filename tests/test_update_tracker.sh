@@ -95,7 +95,13 @@ grep -q '^systemctl ' "$TEST_LOG"
 
 : > "$TEST_LOG"
 HEALTH_FAIL=1 expect_failure 'API did not respond'
-[[ $(grep -c '^health$' "$TEST_LOG") -gt 1 ]]
+# The first start after an upgrade may run a database migration, so the default wait is long.
+[[ $(grep -c '^health$' "$TEST_LOG") -eq 60 ]]
+: > "$TEST_LOG"
+TRACKER_HEALTH_ATTEMPTS=3 HEALTH_FAIL=1 expect_failure 'API did not respond'
+[[ $(grep -c '^health$' "$TEST_LOG") -eq 3 ]]
+: > "$TEST_LOG"
+TRACKER_HEALTH_ATTEMPTS=0 expect_failure 'TRACKER_HEALTH_ATTEMPTS'
 
 : > "$TEST_LOG"
 SERVICE_NOT_ACTIVE=1 expect_failure 'not active'

@@ -171,6 +171,13 @@
       },
       "AircraftSummary": {
         "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Category"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
           "destination": {
             "anyOf": [
               {
@@ -229,6 +236,16 @@
               }
             ]
           },
+          "primary_category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "times_seen": {
             "title": "Times Seen",
             "type": "integer"
@@ -236,9 +253,16 @@
           "visit_count": {
             "title": "Visit Count",
             "type": "integer"
+          },
+          "visits_30d": {
+            "title": "Visits 30D",
+            "type": "integer"
           }
         },
         "required": [
+          "categories",
+          "primary_category",
+          "visits_30d",
           "hex",
           "first_seen",
           "last_seen",
@@ -354,6 +378,88 @@
         "title": "AirportInfo",
         "type": "object"
       },
+      "CategoriesResponse": {
+        "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/CategoryDefinition"
+            },
+            "title": "Categories",
+            "type": "array"
+          }
+        },
+        "required": [
+          "categories"
+        ],
+        "title": "CategoriesResponse",
+        "type": "object"
+      },
+      "Category": {
+        "properties": {
+          "details": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Details",
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/components/schemas/CategoryId"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "details"
+        ],
+        "title": "Category",
+        "type": "object"
+      },
+      "CategoryDefinition": {
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/CategoryId"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "rank": {
+            "title": "Rank",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "rank"
+        ],
+        "title": "CategoryDefinition",
+        "type": "object"
+      },
+      "CategoryId": {
+        "enum": [
+          "emergency",
+          "watchlist",
+          "military",
+          "police",
+          "firefighting",
+          "medical",
+          "government",
+          "notable",
+          "rare_type",
+          "unusual_behaviour",
+          "helicopter",
+          "new",
+          "regular"
+        ],
+        "title": "CategoryId",
+        "type": "string"
+      },
       "CurrentAircraftResponse": {
         "properties": {
           "aircraft": {
@@ -387,6 +493,13 @@
               }
             ],
             "title": "Altitude Ft"
+          },
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Category"
+            },
+            "title": "Categories",
+            "type": "array"
           },
           "destination": {
             "anyOf": [
@@ -497,6 +610,16 @@
               }
             ]
           },
+          "primary_category": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoryId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "seen_at": {
             "title": "Seen At",
             "type": "number"
@@ -522,9 +645,16 @@
               }
             ],
             "title": "Track Deg"
+          },
+          "visits_30d": {
+            "title": "Visits 30D",
+            "type": "integer"
           }
         },
         "required": [
+          "categories",
+          "primary_category",
+          "visits_30d",
           "id",
           "hex",
           "on_ground",
@@ -843,6 +973,7 @@
     },
     "/aircraft/interesting": {
       "get": {
+        "description": "Aircraft seen in the window that have at least one category, newest first.",
         "operationId": "interesting_aircraft_aircraft_interesting_get",
         "parameters": [
           {
@@ -1041,6 +1172,25 @@
           }
         },
         "summary": "Aircraft Info"
+      }
+    },
+    "/categories": {
+      "get": {
+        "description": "Category identifiers, labels and precedence (rank 1 is highest).",
+        "operationId": "category_definitions_categories_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CategoriesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Category Definitions"
       }
     },
     "/config": {

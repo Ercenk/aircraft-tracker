@@ -1,7 +1,7 @@
 # Aircraft categories design
 
 Date: 2026-12-28
-Status: approved decisions; awaiting user review of this spec
+Status: approved; implemented in the tracker (dashboard in progress)
 Repositories: `Ercenk/aircraft-tracker` (owns the API contract) and `Ercenk/aircrafts` (touchscreen dashboard)
 
 ## Goal
@@ -203,6 +203,8 @@ CREATE INDEX IF NOT EXISTS idx_visits_hex_started ON visits(hex, started_at);
 - `readsb_military INTEGER NOT NULL DEFAULT 0`
 - `is_helicopter INTEGER NOT NULL DEFAULT 0`
 - `rare_type_code TEXT`
+- `registration TEXT`: the latest readsb `r`, uppercase, used for watchlist
+  registration matching (added during implementation; storage only)
 
 Poll write, in the existing `log_sighting` transaction:
 
@@ -246,8 +248,11 @@ days. The README documents both windows.
 
 ### Migration and backfill
 
-`init_db()` runs once, in one `BEGIN IMMEDIATE` transaction, when the `visits`
-table did not exist before startup:
+`init_db()` runs the migration once, in one `BEGIN IMMEDIATE` transaction,
+when SQLite `PRAGMA user_version` is below 2, and sets it to 2 in the same
+transaction. (Implementation note: the version marker replaces checking
+whether the `visits` table existed, so an interrupted migration is retried
+instead of leaving an empty `visits` table.) Steps:
 
 1. Create the tables and add the new `aircraft_log` columns.
 2. Build visits from `sightings` using the existing ordered `LAG(seen_at)`

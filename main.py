@@ -15,9 +15,10 @@ OpenAPI:
 
 Endpoints:
     GET /config                        - tracker location and search radius
+    GET /categories                    - category identifiers and precedence
     GET /aircraft/current              - aircraft currently within radius
     GET /aircraft/timeline             - sighting log (paginated, filterable)
-    GET /aircraft/interesting          - aircraft flagged interesting
+    GET /aircraft/interesting          - aircraft with at least one category
     GET /aircraft/{hex}/info           - enriched info + photo (cached)
     GET /aircraft/{hex}/history        - all logged sightings for one hex
 """
@@ -25,6 +26,7 @@ import asyncio
 import logging
 import math
 import os
+import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, contextmanager
@@ -34,9 +36,17 @@ from typing import Literal
 
 import requests
 from fastapi import FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, model_serializer
 
 import db
+import plane_alert
+from categories import (
+    CATEGORY_DEFINITIONS,
+    CategoryId,
+    derive_categories,
+    legacy_reason,
+    sample_details,
+)
 from enrich import (
     get_aircraft_info,
     get_flight_route,
@@ -58,9 +68,6 @@ SLOW_POLL_SECONDS = 1.0
 SLOW_API_SECONDS = 1.0
 logger = logging.getLogger("tracker")
 
-# Squawk codes that are always "interesting"
-EMERGENCY_SQUAWKS = {"7500", "7600", "7700"}
-LOW_ALTITUDE_FT = 500          # flag anything under this (adjust for your terrain)
 RARE_TYPE_MAX_SEEN = 2         # a type is "rare" if seen this many times or fewer, ever
 HEADING_HISTORY_LEN = 6        # how many recent headings to keep per hex for circling detection
 CIRCLING_HEADING_STD_DEG = 40  # rough std-dev threshold on heading = likely circling
@@ -129,58 +136,31 @@ def normalize_readsb_aircraft(raw: dict) -> dict | None:
     }
 
 
-def classify_instant(hex_code: str, raw: dict, ac: dict, is_new: bool) -> str | None:
-    """Everything decidable at poll time, with no external API call."""
-    reasons = []
-
-    squawk = (ac.get("squawk") or "").strip()
-    if squawk in EMERGENCY_SQUAWKS:
-        reasons.append(f"emergency_squawk_{squawk}")
-
-    emergency = (ac.get("emergency") or "").strip().lower()
-    if emergency and emergency != "none":
-        reasons.append(f"emergency_{emergency}")
-
-    # readsb's bundled aircraft DB flags military registrations directly.
-    # dbFlags bit 1 (value 1) = military.
-    db_flags = raw.get("dbFlags")
-    if isinstance(db_flags, int) and db_flags & 1:
-        reasons.append("military")
-
-    # ADS-B emitter category: A7 = rotorcraft/helicopter
-    if raw.get("category") == "A7":
-        reasons.append("helicopter")
-
-    if is_new:
-        reasons.append("first_sighting")
-
-    alt = ac.get("altitude_ft")
-    if not ac.get("on_ground") and isinstance(alt, (int, float)) and alt < LOW_ALTITUDE_FT:
-        reasons.append("very_low_altitude")
-
+def observe_sighting(hex_code: str, raw: dict, ac: dict) -> dict:
+    """Facts decidable at poll time, with no external API call."""
+    emergency, unusual = sample_details(
+        ac.get("squawk"), ac.get("emergency"), ac.get("altitude_ft"), ac.get("on_ground")
+    )
     if is_circling(hex_code, ac.get("track_deg")):
-        reasons.append("circling")
-
-    reason = db.watchlist_reason(db.match_watchlist_hex(hex_code))
-    if reason:
-        reasons.append(reason)
-
-    return ",".join(reasons) if reasons else None
+        unusual.append("circling")
+    # readsb's aircraft database (--db-file) sets dbFlags bit 1 for military airframes.
+    db_flags = raw.get("dbFlags")
+    registration = raw.get("r")
+    return {
+        "emergency": emergency,
+        "unusual": unusual,
+        "military": isinstance(db_flags, int) and not isinstance(db_flags, bool) and bool(db_flags & 1),
+        # ADS-B emitter category A7 = rotorcraft
+        "helicopter": raw.get("category") == "A7",
+        "registration": registration.strip().upper() or None if isinstance(registration, str) else None,
+    }
 
 
 def classify_after_enrichment(hex_code: str, info: dict):
-    """Runs once per newly-seen aircraft, after we've looked up its type/
-    registration. Flags rare types and registration-based watchlist hits."""
+    """Runs once per newly-seen aircraft after its type lookup; records a rare type."""
     type_code = info.get("type_code")
-    if type_code:
-        seen_count = db.count_type_seen(type_code)
-        if seen_count <= RARE_TYPE_MAX_SEEN:
-            db.append_interesting_reason(hex_code, f"rare_type_{type_code}")
-
-    registration = info.get("registration")
-    reason = db.watchlist_reason(db.match_watchlist_registration(registration))
-    if reason:
-        db.append_interesting_reason(hex_code, reason)
+    if type_code and db.count_type_seen(type_code) <= RARE_TYPE_MAX_SEEN:
+        db.set_rare_type(hex_code, type_code)
 
 
 def fetch_readsb() -> list:
@@ -225,7 +205,7 @@ def poll_once() -> tuple[int, set[Lookup]]:
         hex_code = ac["hex"]
         first_seen = db.get_first_seen(hex_code)
         is_new = first_seen is None
-        db.log_sighting(ac, distance, classify_instant(hex_code, raw, ac, is_new))
+        db.log_sighting(ac, distance, observe_sighting(hex_code, raw, ac))
         retained += 1
 
         cached = db.get_cached_meta(hex_code)
@@ -332,16 +312,19 @@ async def lifespan(app: FastAPI):
         stop = asyncio.Event()
         queue: asyncio.Queue[Lookup | None] = asyncio.Queue(maxsize=LOOKUP_QUEUE_SIZE)
         pending: set[Lookup] = set()
+        halt = threading.Event()
         poller = asyncio.create_task(poll_loop(stop, queue, pending))
         worker = asyncio.create_task(lookup_loop(queue, pending))
+        refresher = asyncio.create_task(plane_alert.refresh_loop(stop, halt))
         try:
             yield
         finally:
             stop.set()
+            halt.set()
             while not queue.empty():
                 queue.get_nowait()
             queue.put_nowait(None)
-            await asyncio.gather(poller, worker)
+            await asyncio.gather(poller, worker, refresher)
 
 
 app = FastAPI(title="Local Aircraft Tracker", lifespan=lifespan)
@@ -393,7 +376,39 @@ class Sighting(BaseModel):
     destination: AirportInfo | None = None
 
 
-class AircraftSummary(BaseModel):
+class Category(BaseModel):
+    id: CategoryId
+    label: str
+    details: list[str]
+
+
+class CategoryDefinition(BaseModel):
+    id: CategoryId
+    label: str
+    rank: int
+
+
+class CategoriesResponse(BaseModel):
+    categories: list[CategoryDefinition]
+
+
+class Categorized(BaseModel):
+    """Category fields shared by aircraft summaries and current sightings."""
+    categories: list[Category]
+    primary_category: CategoryId | None
+    visits_30d: int
+    interesting_reason: str | None = None  # deprecated; derived from categories
+
+    @model_serializer(mode="wrap")
+    def keep_null_primary_category(self, handler):
+        # Responses omit null fields, but primary_category is always present.
+        data = handler(self)
+        if isinstance(data, dict):
+            data.setdefault("primary_category", None)
+        return data
+
+
+class AircraftSummary(Categorized):
     hex: str
     first_seen: float
     last_seen: float
@@ -401,13 +416,12 @@ class AircraftSummary(BaseModel):
     visit_count: int
     last_flight: str | None = None
     is_interesting: bool
-    interesting_reason: str | None = None
     origin: AirportInfo | None = None
     destination: AirportInfo | None = None
 
 
-class CurrentSighting(Sighting):
-    interesting_reason: str | None = None
+class CurrentSighting(Sighting, Categorized):
+    pass
 
 
 class CurrentAircraftResponse(BaseModel):
@@ -446,6 +460,18 @@ class AircraftInfoResponse(BaseModel):
     destination: AirportInfo | None = None
 
 
+def add_categories(records: list[dict], facts: dict[str, dict]) -> list[dict]:
+    for record in records:
+        found = facts.get(record["hex"])
+        categories = derive_categories(found) if found else []
+        record["categories"] = categories
+        record["primary_category"] = categories[0]["id"] if categories else None
+        record["visits_30d"] = found["visits_30d"] if found else 0
+        record["interesting_reason"] = legacy_reason(categories)
+        record["is_interesting"] = bool(categories)
+    return records
+
+
 @app.get("/config")
 def config():
     return {
@@ -455,6 +481,12 @@ def config():
     }
 
 
+@app.get("/categories", response_model=CategoriesResponse)
+def category_definitions():
+    """Category identifiers, labels and precedence (rank 1 is highest)."""
+    return {"categories": CATEGORY_DEFINITIONS}
+
+
 @app.get(
     "/aircraft/current",
     response_model=CurrentAircraftResponse,
@@ -462,13 +494,13 @@ def config():
 )
 def current_aircraft():
     """Aircraft seen within the last 2 poll intervals (i.e. currently in range)."""
-    cutoff = time.time() - (POLL_INTERVAL_SECS * 2)
+    now = time.time()
+    cutoff = now - (POLL_INTERVAL_SECS * 2)
     with db.get_conn() as conn:
         rows = conn.execute(
-            """SELECT s.*, fr.origin_json, fr.destination_json, al.interesting_reason
+            """SELECT s.*, fr.origin_json, fr.destination_json
                FROM sightings s
                LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(s.flight))
-               LEFT JOIN aircraft_log al ON al.hex = s.hex
                INNER JOIN (
                    SELECT hex, MAX(seen_at) AS max_seen FROM sightings GROUP BY hex
                ) latest ON s.hex = latest.hex AND s.seen_at = latest.max_seen
@@ -476,7 +508,12 @@ def current_aircraft():
                ORDER BY s.distance_miles ASC""",
             (cutoff,),
         ).fetchall()
-    return {"count": len(rows), "aircraft": [db.add_route_to_record(r) for r in rows]}
+        hexes = sorted({row["hex"] for row in rows})
+        facts = db.category_facts(
+            conn, f"al.hex IN ({','.join('?' * len(hexes))})", hexes, now
+        ) if hexes else {}
+    records = add_categories([db.add_route_to_record(r) for r in rows], facts)
+    return {"count": len(records), "aircraft": records}
 
 
 @app.get(
@@ -511,17 +548,24 @@ def timeline(
     response_model_exclude_none=True,
 )
 def interesting_aircraft(since_hours: float = Query(24 * 7, description="lookback window")):
-    cutoff = time.time() - since_hours * 3600
+    """Aircraft seen in the window that have at least one category, newest first."""
+    now = time.time()
+    cutoff = now - since_hours * 3600
     with db.get_conn() as conn:
         rows = conn.execute(
             """SELECT al.*, fr.origin_json, fr.destination_json
                FROM aircraft_log al
                LEFT JOIN flight_routes fr ON fr.callsign = UPPER(TRIM(al.last_flight))
-               WHERE al.is_interesting = 1 AND al.last_seen >= ?
+               WHERE al.last_seen >= ?
                ORDER BY al.last_seen DESC""",
             (cutoff,),
         ).fetchall()
-    return {"count": len(rows), "aircraft": [db.add_route_to_record(r) for r in rows]}
+        facts = db.category_facts(conn, "al.last_seen >= ?", (cutoff,), now)
+    records = [
+        record for record in add_categories([db.add_route_to_record(r) for r in rows], facts)
+        if record["categories"]
+    ]
+    return {"count": len(records), "aircraft": records}
 
 
 @app.get(
@@ -563,11 +607,12 @@ def aircraft_history(hex_code: str, limit: int = Query(1000, le=10000)):
                WHERE al.hex = ?""",
             (hex_code.lower(),),
         ).fetchone()
+        facts = db.category_facts(conn, "al.hex = ?", (hex_code.lower(),), time.time())
     if not rows:
         raise HTTPException(status_code=404, detail="No sightings logged for this aircraft")
     return {
         "hex": hex_code.lower(),
-        "summary": db.add_route_to_record(log_row) if log_row else None,
+        "summary": add_categories([db.add_route_to_record(log_row)], facts)[0] if log_row else None,
         "sightings": [db.add_route_to_record(r) for r in rows],
     }
 
